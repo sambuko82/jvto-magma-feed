@@ -2,6 +2,7 @@
 data/
 exports/
 .codex-run/
+jvto-magma-feed/
 
 # Local environment overrides
 .env
