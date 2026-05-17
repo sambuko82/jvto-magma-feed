@@ -1,0 +1,12 @@
+# Runtime cache and generated snapshots
+data/
+exports/
+.codex-run/
+
+# Local environment overrides
+.env
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
