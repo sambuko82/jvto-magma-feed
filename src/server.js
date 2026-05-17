@@ -1,38 +1,50 @@
 import http from "node:http";
-import { URL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { CACHE_TTL_MS, DEFAULT_VOLCANO_CODES } from "./config.js";
 import { getCachedOrFresh } from "./collector.js";
 import { fetchDailySummary, fetchRecentEruptions } from "./magma-client.js";
-import { buildWidget } from "./advisory.js";
+import { buildAdvisoryPayload, buildWidget, normalizeLanguage } from "./advisory.js";
 import { handleMcpRequest } from "./mcp.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const ALLOWED_LANGUAGES = new Set(["en", "id"]);
 
-let feedPromise = null;
+export function createMagmaServer(options = {}) {
+  const feedProvider = options.feedProvider || createCachedFeedProvider();
 
-async function getFeed() {
-  if (!feedPromise) {
-    feedPromise = getCachedOrFresh({ ttlMs: CACHE_TTL_MS }).finally(() => {
-      feedPromise = null;
-    });
-  }
-  return feedPromise;
+  return http.createServer(async (req, res) => {
+    try {
+      await route(req, res, feedProvider);
+    } catch (error) {
+      sendJson(res, error.statusCode || 500, {
+        error: error.message,
+        servedAt: new Date().toISOString()
+      });
+    }
+  });
 }
 
-const server = http.createServer(async (req, res) => {
-  try {
-    await route(req, res);
-  } catch (error) {
-    sendJson(res, 500, {
-      error: error.message,
-      servedAt: new Date().toISOString()
-    });
-  }
-});
+function createCachedFeedProvider() {
+  let feedPromise = null;
+  return async function getFeed() {
+    if (!feedPromise) {
+      feedPromise = getCachedOrFresh({ ttlMs: CACHE_TTL_MS }).finally(() => {
+        feedPromise = null;
+      });
+    }
+    return feedPromise;
+  };
+}
 
-async function route(req, res) {
+async function route(req, res, feedProvider) {
   const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
+
+  if (req.method === "OPTIONS") {
+    sendOptions(res);
+    return;
+  }
 
   if (req.method === "GET" && url.pathname === "/health") {
     sendJson(res, 200, { ok: true, service: "jvto-magma-feed", time: new Date().toISOString() });
@@ -40,37 +52,28 @@ async function route(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/latest") {
-    const feed = await getFeed();
-    const codes = parseCodes(url);
-    sendJson(res, 200, {
-      source: feed.source,
-      fetchedAt: feed.fetchedAt,
-      stale: Boolean(feed.stale),
+    const feed = await feedProvider();
+    const codes = parseCodes(url, feed);
+    sendJson(res, 200, withFeedMeta(feed, {
       reports: Object.fromEntries(codes.map((code) => [code, feed.latest?.[code] || null]))
-    });
+    }));
     return;
   }
 
   if (req.method === "GET" && url.pathname.startsWith("/api/magma/volcano/")) {
-    const code = url.pathname.split("/").pop().toUpperCase();
-    const feed = await getFeed();
-    sendJson(res, feed.latest?.[code] ? 200 : 404, {
-      report: feed.latest?.[code] || null,
-      stale: Boolean(feed.stale),
-      fetchedAt: feed.fetchedAt
-    });
+    const feed = await feedProvider();
+    const code = validateCode(url.pathname.split("/").pop(), feed);
+    sendJson(res, feed.latest?.[code] ? 200 : 404, withFeedMeta(feed, {
+      report: feed.latest?.[code] || null
+    }));
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/daily") {
-    const date = url.searchParams.get("date") || new Date().toISOString().slice(0, 10);
-    const feed = await getFeed();
+    const date = validateDate(url.searchParams.get("date") || new Date().toISOString().slice(0, 10));
+    const feed = await feedProvider();
     if (feed.dailySummary?.date === date) {
-      sendJson(res, 200, {
-        dailySummary: feed.dailySummary,
-        stale: Boolean(feed.stale),
-        fetchedAt: feed.fetchedAt
-      });
+      sendJson(res, 200, withFeedMeta(feed, { dailySummary: feed.dailySummary }));
       return;
     }
 
@@ -83,24 +86,18 @@ async function route(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/activity-levels") {
-    const feed = await getFeed();
-    sendJson(res, feed.activityLevels ? 200 : 404, {
-      activityLevels: feed.activityLevels || null,
-      stale: Boolean(feed.stale),
-      fetchedAt: feed.fetchedAt
-    });
+    const feed = await feedProvider();
+    sendJson(res, feed.activityLevels ? 200 : 404, withFeedMeta(feed, {
+      activityLevels: feed.activityLevels || null
+    }));
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/eruptions") {
-    const page = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
-    const feed = await getFeed();
+    const page = validatePage(url.searchParams.get("page") || 1);
+    const feed = await feedProvider();
     if (feed.recentEruptions?.page === page) {
-      sendJson(res, 200, {
-        recentEruptions: feed.recentEruptions,
-        stale: Boolean(feed.stale),
-        fetchedAt: feed.fetchedAt
-      });
+      sendJson(res, 200, withFeedMeta(feed, { recentEruptions: feed.recentEruptions }));
       return;
     }
 
@@ -113,51 +110,128 @@ async function route(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/seismic-90d") {
-    const code = (url.searchParams.get("code") || DEFAULT_VOLCANO_CODES[0]).toUpperCase();
-    const feed = await getFeed();
-    sendJson(res, feed.seismic90d?.[code] ? 200 : 404, {
-      seismic90d: feed.seismic90d?.[code] || null,
-      stale: Boolean(feed.stale),
-      fetchedAt: feed.fetchedAt
-    });
+    const feed = await feedProvider();
+    const code = validateCode(url.searchParams.get("code") || DEFAULT_VOLCANO_CODES[0], feed);
+    sendJson(res, feed.seismic90d?.[code] ? 200 : 404, withFeedMeta(feed, {
+      seismic90d: feed.seismic90d?.[code] || null
+    }));
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/api/magma/widget") {
-    const feed = await getFeed();
-    sendJson(res, 200, { items: buildWidget(feed, parseCodes(url)) });
+    const feed = await feedProvider();
+    sendJson(res, 200, withFeedMeta(feed, { items: buildWidget(feed, parseCodes(url, feed)) }));
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/magma/advisory") {
+    const feed = await feedProvider();
+    const language = validateLanguage(url.searchParams.get("language") || "en");
+    const tourDate = validateOptionalDate(url.searchParams.get("tourDate"));
+    const codes = parseCodes(url, feed);
+    sendJson(res, 200, buildAdvisoryPayload(feed, { codes, language, tourDate }));
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/mcp") {
     const body = await readJson(req);
-    sendJson(res, 200, await handleMcpRequest(body, getFeed));
+    sendJson(res, 200, await handleMcpRequest(body, feedProvider));
     return;
   }
 
   sendJson(res, 404, { error: "Not found" });
 }
 
-function parseCodes(url) {
+function withFeedMeta(feed, payload) {
+  return {
+    source: feed.source,
+    fetchedAt: feed.fetchedAt,
+    stale: Boolean(feed.stale),
+    staleReason: feed.staleReason || "",
+    servedAt: feed.servedAt || "",
+    errors: feed.errors || [],
+    ...payload
+  };
+}
+
+function parseCodes(url, feed) {
   const raw = url.searchParams.get("codes");
-  return (raw ? raw.split(",") : DEFAULT_VOLCANO_CODES).map((code) => code.trim().toUpperCase()).filter(Boolean);
+  const codes = (raw ? raw.split(",") : DEFAULT_VOLCANO_CODES).map((code) => validateCode(code, feed));
+  return codes.filter(Boolean);
+}
+
+function validateCode(value, feed) {
+  const code = String(value || "").trim().toUpperCase();
+  const allowed = new Set([...(feed.codes || []), ...DEFAULT_VOLCANO_CODES, ...Object.keys(feed.latest || {})]);
+  if (!code || !/^[A-Z0-9]{2,5}$/.test(code)) throw new HttpError(400, `Invalid volcano code: ${value || ""}`);
+  if (allowed.size && !allowed.has(code)) throw new HttpError(400, `Unsupported volcano code: ${code}`);
+  return code;
+}
+
+function validateLanguage(value) {
+  const language = normalizeLanguage(value);
+  if (!ALLOWED_LANGUAGES.has(String(value || "").toLowerCase())) throw new HttpError(400, `Unsupported language: ${value}`);
+  return language;
+}
+
+function validateOptionalDate(value) {
+  if (!value) return "";
+  return validateDate(value);
+}
+
+function validateDate(value) {
+  if (!DATE_PATTERN.test(String(value || ""))) throw new HttpError(400, `Invalid date: ${value}`);
+  return value;
+}
+
+function validatePage(value) {
+  const page = Number(value);
+  if (!Number.isInteger(page) || page < 1) throw new HttpError(400, `Invalid page: ${value}`);
+  return page;
 }
 
 async function readJson(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch {
+    throw new HttpError(400, "Malformed JSON request body");
+  }
+}
+
+function sendOptions(res) {
+  res.writeHead(204, corsHeaders());
+  res.end();
 }
 
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
+    ...corsHeaders(),
     "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "access-control-allow-origin": process.env.CORS_ALLOW_ORIGIN || "*"
+    "cache-control": "no-store"
   });
   res.end(`${JSON.stringify(payload, null, 2)}\n`);
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(`JVTO MAGMA feed listening on http://${HOST}:${PORT}`);
-});
+function corsHeaders() {
+  return {
+    "access-control-allow-origin": process.env.CORS_ALLOW_ORIGIN || "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type"
+  };
+}
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const server = createMagmaServer();
+  server.listen(PORT, HOST, () => {
+    console.log(`JVTO MAGMA feed listening on http://${HOST}:${PORT}`);
+  });
+}

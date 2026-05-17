@@ -1,5 +1,5 @@
 import { DEFAULT_VOLCANO_CODES } from "./config.js";
-import { generateTravelAdvisory } from "./advisory.js";
+import { buildOperationsDigest, buildRiskSnapshot, generateGuestAdvisory, generateTravelAdvisory, normalizeLanguage } from "./advisory.js";
 
 export const MCP_TOOLS = [
   {
@@ -68,6 +68,54 @@ export const MCP_TOOLS = [
       required: ["code"]
     },
     annotations: { readOnlyHint: true, destructiveHint: false }
+  },
+  {
+    name: "get_jvto_volcano_risk_snapshot",
+    description: "Get deterministic JVTO risk snapshots for one or more destination volcano codes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        codes: {
+          type: "array",
+          items: { type: "string", enum: DEFAULT_VOLCANO_CODES },
+          default: DEFAULT_VOLCANO_CODES
+        },
+        language: { type: "string", enum: ["en", "id"], default: "en" },
+        tourDate: { type: "string" }
+      }
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false }
+  },
+  {
+    name: "generate_jvto_guest_advisory",
+    description: "Generate deterministic guest-facing JVTO advisory text and structured risk evidence for a destination volcano.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", enum: DEFAULT_VOLCANO_CODES },
+        tourDate: { type: "string" },
+        language: { type: "string", enum: ["en", "id"], default: "en" }
+      },
+      required: ["code"]
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false }
+  },
+  {
+    name: "get_jvto_operations_digest",
+    description: "Get a compact JVTO operations digest separating destination advisory from national eruption watch.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        codes: {
+          type: "array",
+          items: { type: "string", enum: DEFAULT_VOLCANO_CODES },
+          default: DEFAULT_VOLCANO_CODES
+        },
+        language: { type: "string", enum: ["en", "id"], default: "en" },
+        tourDate: { type: "string" }
+      }
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false }
   }
 ];
 
@@ -131,8 +179,51 @@ async function callTool(name, args, feedProvider) {
       content: [{ type: "text", text: generateTravelAdvisory(report, args) }]
     };
   }
+  if (name === "get_jvto_volcano_risk_snapshot") {
+    const language = normalizeLanguage(args.language);
+    const codes = normalizeCodesArg(args.codes, feed);
+    const snapshots = codes.map((item) => buildRiskSnapshot(feed, item, { language, tourDate: args.tourDate }));
+    return content({
+      source: feed.source,
+      fetchedAt: feed.fetchedAt,
+      stale: Boolean(feed.stale),
+      staleReason: feed.staleReason || "",
+      servedAt: feed.servedAt || "",
+      errors: feed.errors || [],
+      language,
+      tourDate: args.tourDate || "",
+      snapshots
+    });
+  }
+  if (name === "generate_jvto_guest_advisory") {
+    const report = feed.latest?.[code];
+    if (!report) throw new Error(`No cached report found for ${code}`);
+    const language = normalizeLanguage(args.language);
+    const snapshot = buildRiskSnapshot(feed, code, { language, tourDate: args.tourDate });
+    const text = generateGuestAdvisory(snapshot, { language, tourDate: args.tourDate });
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: { text, snapshot }
+    };
+  }
+  if (name === "get_jvto_operations_digest") {
+    const language = normalizeLanguage(args.language);
+    const codes = normalizeCodesArg(args.codes, feed);
+    return content(buildOperationsDigest(feed, { language, codes, tourDate: args.tourDate }));
+  }
 
   throw new Error(`Unknown tool: ${name}`);
+}
+
+function normalizeCodesArg(value, feed) {
+  const codes = (Array.isArray(value) && value.length ? value : feed.codes || DEFAULT_VOLCANO_CODES)
+    .map((item) => String(item || "").trim().toUpperCase())
+    .filter(Boolean);
+  const allowed = new Set([...(feed.codes || []), ...DEFAULT_VOLCANO_CODES, ...Object.keys(feed.latest || {})]);
+  for (const item of codes) {
+    if (!allowed.has(item)) throw new Error(`Unsupported volcano code: ${item}`);
+  }
+  return codes;
 }
 
 function content(data) {

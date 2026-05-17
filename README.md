@@ -26,6 +26,7 @@ Default server: `http://127.0.0.1:8787`.
 - `GET /api/magma/activity-levels`
 - `GET /api/magma/eruptions?page=1`
 - `GET /api/magma/widget?codes=IJE,BRO`
+- `GET /api/magma/advisory?codes=IJE,BRO&language=en&tourDate=YYYY-MM-DD`
 - `POST /mcp`
 
 ## MCP Tools
@@ -36,6 +37,9 @@ Default server: `http://127.0.0.1:8787`.
 - `get_seismic_90d(code)`
 - `get_recent_eruptions(page)`
 - `generate_jvto_travel_advisory(code, tourDate, language)`
+- `get_jvto_volcano_risk_snapshot(codes, language, tourDate)`
+- `generate_jvto_guest_advisory(code, tourDate, language)`
+- `get_jvto_operations_digest(codes, language, tourDate)`
 
 ## Exports
 
@@ -47,6 +51,7 @@ Default server: `http://127.0.0.1:8787`.
 - `exports/daily-summary.json`
 - `exports/seismic-90d.json`
 - `exports/eruptions.json`
+- `exports/advisory.json`
 - `exports/volcano-status.md`
 
 ## llm-wiki Consumption

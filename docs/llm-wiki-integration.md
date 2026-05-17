@@ -30,6 +30,7 @@ Then read:
 
 - `F:\magma-feed\exports\latest.json`
 - `F:\magma-feed\exports\widget.json`
+- `F:\magma-feed\exports\advisory.json`
 - `F:\magma-feed\exports\volcano-status.md`
 
 ## Optional Copy Into llm-wiki
